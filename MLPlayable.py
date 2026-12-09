@@ -143,6 +143,12 @@ csv_fp = open(csv_file, mode="w", newline="")
 csv_writer = csv.DictWriter(csv_fp, fieldnames=csv_headers)
 csv_writer.writeheader()
 
+import gzip
+
+timelapse_fp = gzip.open(f"timelapse_{datetime.now():%Y%m%d_%H%M%S}.bin.gz", "ab")
+timelapse_frames = 0
+color_index = {c: i + 1 for i, c in enumerate(shape_colors)}
+
 # console = logging.StreamHandler()
 # console.setLevel(logging.INFO)
 # formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
@@ -191,6 +197,7 @@ class TetrisEnv:
         self.score = 0
         self.change_piece = False
         self.last_aggregate_height = 0
+        self.last_holes = 0
 
         self.window = pygame.display.set_mode((s_width, s_height))
         pygame.display.set_caption("Tetris AI")
@@ -253,6 +260,9 @@ class TetrisEnv:
         # self.level_time += pygame.time.get_ticks()
         self.render()
 
+        if action != 4:
+            self.pending_actions = []  # manual move invalidates any queued plan
+
         if action == 4:
             if not hasattr(self, "pending_actions") or not self.pending_actions:
                 plan = self.get_best_plan()
@@ -273,6 +283,7 @@ class TetrisEnv:
         self.current_piece.y += 1
         if not valid_space(self.current_piece, self.grid):
             locked = True
+            self.pending_actions = []  # plan belonged to the piece that just locked
             self.current_piece.y -= 1
             for pos in convert_shape_format(
                 self.current_piece
@@ -292,6 +303,15 @@ class TetrisEnv:
         cleared = clear_rows(self.grid, self.locked_positions)
         self.grid = create_grid(self.locked_positions)
         self.score += cleared * 10
+
+        if locked:
+            global timelapse_frames
+            timelapse_fp.write(
+                bytes(color_index.get(c, 0) for row in self.grid for c in row)
+            )
+            timelapse_frames += 1
+            if timelapse_frames % 1000 == 0:
+                timelapse_fp.flush()  # a crash loses at most 1000 frames
 
         reward = self.evaluate_board(self.grid, cleared, True) if locked else 0  # reward only when a piece is placed
 
@@ -537,18 +557,24 @@ class TetrisEnv:
         # # )
 
         survival_bonus = 0.1  # was 1 per step
-        clear_reward = (
-            cleared**2
-        ) * 100  # was *10; one line is now worth 1000 steps of survival
+        clear_reward = cleared**2  # 1/4/9/16 for 1-4 lines; keeps rewards O(1) for DQN
+        # Holes: charge only for the change, and only on a real placement (logs=True),
+        # so the planner's what-if boards don't touch last_holes.
+        hole_penalty = 0.0
+        if logs:
+            holes = count_holes(grid)
+            hole_penalty = -0.5 * (holes - self.last_holes)
+            self.last_holes = holes
         value = (
             survival_bonus
             + clear_reward
             + flatness_bonus
             + height_penalty
             + aggregate_height_penalty
+            + hole_penalty
         )
         if self.done:
-            value -= 2
+            value -= 20  # dying must cost more than a 4-line clear earns
 
         if logs:
             global episode_counter
@@ -563,7 +589,7 @@ class TetrisEnv:
                 # f"survival_bonus: {round(survival_bonus, 2)}, "
                 f"height_penalty: {round(height_penalty, 2)}, "
                 f"aggregate_height_penalty: {round(aggregate_height_penalty, 2)}, "
-                # f"holes: {round(hole_penalty, 2)}, "
+                f"holes: {round(hole_penalty, 2)}, "
                 # f"well_penalty: {round(well_penalty, 2)}, "
                 # f":lost_penalty: {round(lost_penalty, 2)}"
             )
@@ -578,7 +604,7 @@ class TetrisEnv:
                     # "survival_bonus": round(survival_bonus, 2),
                     "height_penalty": round(height_penalty, 2),
                     "aggregate_height_penalty": round(aggregate_height_penalty, 2),
-                    # "holes": round(hole_penalty, 2),
+                    "holes": round(hole_penalty, 2),
                     # "well_penalty": round(well_penalty, 2),
                     # "lost_penalty": round(lost_penalty, 2)
                 }
@@ -932,6 +958,7 @@ def main_menu():
     model.save("tetris_dqn_model")
     model.save_replay_buffer("tetris_dqn_buffer")
     csv_fp.close()
+    timelapse_fp.close()
     logger.info("Finished all episodes. Model saved. CSV file closed.")
 
 
