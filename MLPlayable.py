@@ -581,18 +581,6 @@ class TetrisEnv:
             if self.done:
                 episode_counter += 1
 
-            logger.info(
-                f"Reward: {round(value, 2)}, Cleared: {round(cleared, 2)}, "
-                # f"setup_reward: {round(setup_reward, 2)}, "
-                f"flatness_bonus: {round(flatness_bonus, 2)}, "
-                # f"progress_reward: {round(progress_reward, 2)}, "
-                # f"survival_bonus: {round(survival_bonus, 2)}, "
-                f"height_penalty: {round(height_penalty, 2)}, "
-                f"aggregate_height_penalty: {round(aggregate_height_penalty, 2)}, "
-                f"holes: {round(hole_penalty, 2)}, "
-                # f"well_penalty: {round(well_penalty, 2)}, "
-                # f":lost_penalty: {round(lost_penalty, 2)}"
-            )
             csv_writer.writerow(
                 {
                     "episode": episode_counter,
@@ -609,7 +597,7 @@ class TetrisEnv:
                     # "lost_penalty": round(lost_penalty, 2)
                 }
             )
-            csv_fp.flush()
+            # no per-row flush: Python buffers ~8KB, so a crash loses only the last few dozen rows
 
         return value
 
@@ -935,9 +923,28 @@ def main_menu():
             gradient_steps=2,  # How many gradient steps per update
             exploration_fraction=0.2,  # Longer exploration
             exploration_final_eps=0.02,  # Lower final exploration
+            policy_kwargs=dict(net_arch=[256, 256]),  # default 64x64 is small for a 200-cell board
+            batch_size=128,  # bigger net, bigger batches for steadier updates
         )
 
-    model.learn(total_timesteps=2000000, progress_bar=True)
+    train_hours = float(os.environ.get("TRAIN_HOURS", 0))
+    if train_hours:
+        from stable_baselines3.common.callbacks import CheckpointCallback, ConvertCallback
+
+        # Train in 2M-step chunks until the wall-clock deadline; later chunks keep final epsilon.
+        deadline = time.time() + train_hours * 3600
+        callbacks = [
+            CheckpointCallback(save_freq=4_000_000, save_path="checkpoints", name_prefix="tetris_dqn"),
+            ConvertCallback(lambda _locals, _globals: time.time() < deadline),
+        ]
+        first = True
+        while time.time() < deadline:
+            model.learn(total_timesteps=2000000, callback=callbacks, reset_num_timesteps=first, progress_bar=True)
+            model.save("tetris_dqn_model")
+            first = False
+        logger.info("Time budget of %s hours reached after %d steps.", train_hours, model.num_timesteps)
+    else:
+        model.learn(total_timesteps=2000000, progress_bar=True)
     model.save("tetris_dqn_model")
 
     # Run the trained model
@@ -945,7 +952,9 @@ def main_menu():
     done = False
 
     score = 0
-    while not done:
+    steps = 0
+    while not done and steps < 100_000:  # a good agent could otherwise play past the job's time limit
+        steps += 1
         score = env.envs[0].env.score
         action, _ = model.predict(obs)
         obs, reward, done, _ = env.step(action)
